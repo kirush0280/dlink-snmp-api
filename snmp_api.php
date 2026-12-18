@@ -935,31 +935,42 @@ class DlinkSNMP {
     }
 
     // Сохранение конфигурации коммутатора
+    // ВАЖНО для DES-3200/C1: отправка snmpset на сохранение блокирует поток SNMP на время записи Flash (3-5с).
+    // Если слать snmpset со стандартным retries=5 (6 пакетов подряд), демон SNMP на старых прошивках C1 зависает в deadlock.
+    // Поэтому сначала определяем нужный OID одним чтением, а сам save отправляем СТРОГО одним пакетом (retries = 0).
     public function saveConfig() {
         if (!$this->readWriteRequired) {
             throw new Exception("Для этой операции требуется read-write доступ");
         }
         
         try {
-            $this->logger->info("Попытка сохранения конфигурации коммутатора");
-            
-            // 1. AGENT-GENERAL-MIB::agentSaveCfg (DES-3028/3526/3200 и др.)
-            $result1 = @snmp2_set($this->ip, $this->readWriteCommunity, ".1.3.6.1.4.1.171.12.1.2.6.0", 'i', 2);
-            if ($result1 === false) {
-                $result1 = @snmp2_set($this->ip, $this->readWriteCommunity, ".1.3.6.1.4.1.171.12.1.2.6.0", 'i', 5);
+            $this->logger->info("Попытка сохранения конфигурации коммутатора {$this->ip}");
+
+            $oidNew = ".1.3.6.1.4.1.171.12.1.2.18.4.0"; // DES-3200 rev C1, DES-3810, DGS-3000 и новее
+            $oidOld = ".1.3.6.1.4.1.171.12.1.2.6.0";    // DES-3028, DES-3526, DES-3200 rev A1/B1
+
+            $hasNew = @snmp2_get($this->ip, $this->readOnlyCommunity, $oidNew, 1000000, 0);
+            if ($hasNew !== false) {
+                // Строго retries = 0 (один UDP пакет без повторов во время стирания/записи Flash)
+                @snmp2_set($this->ip, $this->readWriteCommunity, $oidNew, 'i', 2, 1000000, 0);
+                $this->logger->info("Отправлен одиночный пакет сохранения (rev C1 OID .18.4.0, retries=0) на {$this->ip}");
+                return true;
             }
-            if ($result1 === false) {
-                $result1 = @snmp2_set($this->ip, $this->readWriteCommunity, ".1.3.6.1.4.1.171.12.1.2.6.0", 'i', 3);
+
+            $hasOld = @snmp2_get($this->ip, $this->readOnlyCommunity, $oidOld, 1000000, 0);
+            if ($hasOld !== false) {
+                $res = @snmp2_set($this->ip, $this->readWriteCommunity, $oidOld, 'i', 2, 1500000, 0);
+                if ($res === false) {
+                    @snmp2_set($this->ip, $this->readWriteCommunity, $oidOld, 'i', 3, 1500000, 0);
+                }
+                $this->logger->info("Отправлен одиночный пакет сохранения (legacy OID .2.6.0, retries=0) на {$this->ip}");
+                return true;
             }
-            
-            // 2. Альтернативный OID сохранения для новых ревизий DGS/DES
-            $result2 = @snmp2_set($this->ip, $this->readWriteCommunity, ".1.3.6.1.4.1.171.12.1.2.18.4.0", 'i', 2);
-            
-            if ($result1 === false && $result2 === false) {
-                $this->logger->warning("Оба OID сохранения вернули false на {$this->ip}");
-            }
-            
-            $this->logger->info("Запросы на сохранение конфигурации отправлены");
+
+            // Фолбэк, если ни один OID не ответил на чтение — по одному пакету без ретраев
+            @snmp2_set($this->ip, $this->readWriteCommunity, $oidOld, 'i', 2, 1000000, 0);
+            @snmp2_set($this->ip, $this->readWriteCommunity, $oidNew, 'i', 2, 1000000, 0);
+            $this->logger->info("Отправлен фолбэк сохранения (retries=0) на {$this->ip}");
             return true;
         } catch (Exception $e) {
             $this->logger->error("Ошибка при сохранении конфигурации: " . $e->getMessage());
