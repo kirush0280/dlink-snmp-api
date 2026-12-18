@@ -1,6 +1,9 @@
 <?php
-require 'config.php';
-require 'Logger.php';
+error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
+ini_set('display_errors', '0');
+
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/Logger.php';
 
 class DlinkSNMP {
     private $ip;
@@ -9,9 +12,60 @@ class DlinkSNMP {
     private $portCount;
     private $maxBytes;
     private $logger;
+    private $readWriteRequired;
 
-    public function __construct($ip = null) {
+    private function parseSnmpString($raw) {
+        if ($raw === false || $raw === null) {
+            return '';
+        }
+        $str = trim((string)$raw);
+        if (preg_match('/^STRING:\s*"(.*)"$/s', $str, $m)) {
+            return $m[1];
+        }
+        if (preg_match('/^STRING:\s*(.*)$/s', $str, $m)) {
+            return trim($m[1], "\" \t\r\n");
+        }
+        if (strlen($str) >= 2 && $str[0] === '"' && substr($str, -1) === '"') {
+            return substr($str, 1, -1);
+        }
+        return $str;
+    }
+
+    private function parseSnmpInt($raw) {
+        if ($raw === false || $raw === null) {
+            return null;
+        }
+        if (preg_match('/(?:INTEGER|Gauge32|Unsigned32|Counter32):\s*(-?\d+)/i', (string)$raw, $m)) {
+            return (int)$m[1];
+        }
+        if (preg_match('/(-?\d+)/', (string)$raw, $m)) {
+            return (int)$m[1];
+        }
+        return null;
+    }
+
+    private function sanitizePortDescription($desc) {
+        $desc = trim((string)$desc);
+        if ($desc === '') {
+            return '';
+        }
+        $cyrMap = [
+            'А'=>'A','Б'=>'B','В'=>'V','Г'=>'G','Д'=>'D','Е'=>'E','Ё'=>'E','Ж'=>'Zh','З'=>'Z','И'=>'I','Й'=>'Y',
+            'К'=>'K','Л'=>'L','М'=>'M','Н'=>'N','О'=>'O','П'=>'P','Р'=>'R','С'=>'S','Т'=>'T','У'=>'U','Ф'=>'F',
+            'Х'=>'Kh','Ц'=>'Ts','Ч'=>'Ch','Ш'=>'Sh','Щ'=>'Sch','Ъ'=>'','Ы'=>'Y','Ь'=>'','Э'=>'E','Ю'=>'Yu','Я'=>'Ya',
+            'а'=>'a','б'=>'b','в'=>'v','г'=>'g','д'=>'d','е'=>'e','ё'=>'e','ж'=>'zh','з'=>'z','и'=>'i','й'=>'y',
+            'к'=>'k','л'=>'l','м'=>'m','н'=>'n','о'=>'o','п'=>'p','р'=>'r','с'=>'s','т'=>'t','у'=>'u','ф'=>'f',
+            'х'=>'kh','ц'=>'ts','ч'=>'ch','ш'=>'sh','щ'=>'sch','ъ'=>'','ы'=>'y','ь'=>'','э'=>'e','ю'=>'yu','я'=>'ya',
+        ];
+        $desc = strtr($desc, $cyrMap);
+        $desc = preg_replace('/[^\x20-\x7E]/', '', $desc);
+        $desc = preg_replace('/\s+/', ' ', trim($desc));
+        return substr($desc, 0, 32);
+    }
+
+    public function __construct($ip = null, $readWriteRequired = true) {
         $this->logger = Logger::getInstance();
+        $this->readWriteRequired = $readWriteRequired;
         
         if ($ip === null) {
             // Для эндпоинта help не требуется SNMP-инициализация
@@ -20,7 +74,7 @@ class DlinkSNMP {
         
         $this->logger->info("Инициализация DlinkSNMP для IP: $ip");
         
-        $config = include 'config.php';
+        $config = include __DIR__ . '/config.php';
         $this->ip = $ip;
         $this->readOnlyCommunity = $config['snmp']['read_only_community'];
         $this->readWriteCommunity = $config['snmp']['read_write_community'];
@@ -33,10 +87,12 @@ class DlinkSNMP {
                 $this->checkSnmpCommunity($this->readOnlyCommunity, 'read-only');
                 $this->logger->info("Read-only community работает корректно");
                 
-                // Проверяем read-write community
-                $this->logger->debug("Проверка read-write community...");
-                $this->checkSnmpCommunity($this->readWriteCommunity, 'read-write');
-                $this->logger->info("Read-write community работает корректно");
+                // Проверяем read-write community только если необходимо
+                if ($this->readWriteRequired) {
+                    $this->logger->debug("Проверка read-write community...");
+                    $this->checkSnmpCommunity($this->readWriteCommunity, 'read-write');
+                    $this->logger->info("Read-write community работает корректно");
+                }
                 
                 // Определяем количество портов при инициализации
                 $this->portCount = $this->getPortCount();
@@ -55,52 +111,63 @@ class DlinkSNMP {
     // Получение количества портов коммутатора
     private function getPortCount() {
         try {
-            // Получаем общее количество интерфейсов
-            $ifNumber = snmp2_get($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.1.0');
+            // Сначала пробуем BRIDGE-MIB::dot1dBaseNumPorts — точное число физических портов коммутатора
+            $bridgePorts = @snmp2_get($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.17.1.2.0');
+            $parsedBridgePorts = $this->parseSnmpInt($bridgePorts);
+            if ($parsedBridgePorts !== null && $parsedBridgePorts > 0 && $parsedBridgePorts <= 128) {
+                return $parsedBridgePorts;
+            }
+
+            // Фолбэк на общее количество интерфейсов
+            $ifNumber = @snmp2_get($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.1.0');
             if ($ifNumber === false) {
                 throw new Exception("Не удалось получить количество портов");
             }
 
-            // Преобразуем строку вида "INTEGER: 28" в число
-            if (preg_match('/INTEGER: (\d+)/', $ifNumber, $matches)) {
-                $totalPorts = (int)$matches[1];
-                // Обычно первые два интерфейса - системные
+            $totalPorts = $this->parseSnmpInt($ifNumber);
+            if ($totalPorts !== null && $totalPorts > 2) {
                 return $totalPorts - 2;
             }
             
-            // Если не удалось определить, используем безопасное значение по умолчанию
             return 24;
         } catch (Exception $e) {
-            // В случае ошибки используем безопасное значение по умолчанию
             return 24;
         }
     }
 
-    // Создание маски портов с учетом реального количества портов
-    private function createPortMask($portsStr) {
-        $mask = array_fill(0, $this->maxBytes, '00');
+    // Создание маски портов с учетом реальной длины маски коммутатора
+    private function createPortMask($portsStr, $targetBytes = null) {
+        $maskLen = max((int)$this->maxBytes, (int)$targetBytes);
+        if ($maskLen <= 0) {
+            $maskLen = 4;
+        }
+        $mask = array_fill(0, $maskLen, '00');
         
         // Разбираем строку портов (например: "1-4" или "1,2,3,4" или "1-3,5")
         $parts = explode(',', $portsStr);
         foreach ($parts as $part) {
+            $part = trim($part);
+            if ($part === '') {
+                continue;
+            }
             if (strpos($part, '-') !== false) {
                 list($start, $end) = explode('-', $part);
                 if ($end > $this->portCount) {
                     throw new Exception("Порт {$end} выходит за пределы количества портов коммутатора ({$this->portCount})");
                 }
-                $ports = range($start, $end);
+                $ports = range((int)$start, (int)$end);
             } else {
                 if ($part > $this->portCount) {
                     throw new Exception("Порт $part выходит за пределы количества портов коммутатора ({$this->portCount})");
                 }
-                $ports = [$part];
+                $ports = [(int)$part];
             }
             
             foreach ($ports as $port) {
-                $byteIndex = floor(($port - 1) / 8);
+                $byteIndex = (int)floor(($port - 1) / 8);
                 $bitInByte = 7 - (($port - 1) % 8);
                 
-                if ($byteIndex < $this->maxBytes) {
+                if ($byteIndex >= 0 && $byteIndex < $maskLen) {
                     $currentByte = hexdec($mask[$byteIndex]);
                     $mask[$byteIndex] = sprintf("%02X", $currentByte | (1 << $bitInByte));
                 }
@@ -121,7 +188,7 @@ class DlinkSNMP {
             return null;
         }
 
-        if (preg_match('/Hex-STRING: (.+)$/', $result, $matches)) {
+        if (preg_match('/Hex-STRING:\s*(.+)/s', $result, $matches)) {
             $hexMask = preg_replace('/\s+/', '', $matches[1]);
             return str_split($hexMask, 2);
         }
@@ -272,6 +339,10 @@ class DlinkSNMP {
 
     // Обновляем метод createVlan с новыми проверками
     public function createVlan($vlanId) {
+        if (!$this->readWriteRequired) {
+            throw new Exception("Для этой операции требуется read-write доступ");
+        }
+        
         try {
             $vlanId = $this->validateVlanId($vlanId);
             $this->logVlanState("создание VLAN $vlanId");
@@ -336,6 +407,10 @@ class DlinkSNMP {
 
     // Удаление VLAN
     public function deleteVlan($vlanId) {
+        if (!$this->readWriteRequired) {
+            throw new Exception("Для этой операции требуется read-write доступ");
+        }
+        
         try {
             $this->logVlanState("удаление VLAN $vlanId");
             $this->logger->info("Попытка удаления VLAN $vlanId");
@@ -391,6 +466,46 @@ class DlinkSNMP {
         $result = [];
         $parts = explode(',', $portsStr);
         
+        // Получаем все VLAN маски одним запросом для оптимизации
+        $this->logger->debug("Получение tagged масок для всех VLAN");
+        $taggedMasks = snmp2_real_walk($this->ip, $this->readOnlyCommunity, ".1.3.6.1.2.1.17.7.1.4.3.1.2");
+        
+        $this->logger->debug("Получение untagged масок для всех VLAN");
+        $untaggedMasks = snmp2_real_walk($this->ip, $this->readOnlyCommunity, ".1.3.6.1.2.1.17.7.1.4.3.1.4");
+        
+
+        
+        // Парсим маски в удобный формат
+        $parsedTaggedMasks = [];
+        $parsedUntaggedMasks = [];
+        
+        if (is_array($taggedMasks)) {
+            foreach ($taggedMasks as $oid => $value) {
+                if (preg_match('/\.(\d+)$/', $oid, $matches)) {
+                    $vlanId = $matches[1];
+                    if (preg_match('/Hex-STRING:\s*(.+)/s', $value, $hexMatches)) {
+                        $hexMask = preg_replace('/\s+/', '', $hexMatches[1]);
+                        $parsedTaggedMasks[$vlanId] = str_split($hexMask, 2);
+                        $this->logger->debug("VLAN $vlanId tagged маска: $hexMask");
+                    }
+                }
+            }
+        }
+        
+        if (is_array($untaggedMasks)) {
+            foreach ($untaggedMasks as $oid => $value) {
+                if (preg_match('/\.(\d+)$/', $oid, $matches)) {
+                    $vlanId = $matches[1];
+                    if (preg_match('/Hex-STRING:\s*(.+)/s', $value, $hexMatches)) {
+                        $hexMask = preg_replace('/\s+/', '', $hexMatches[1]);
+                        $parsedUntaggedMasks[$vlanId] = str_split($hexMask, 2);
+                        $this->logger->debug("VLAN $vlanId untagged маска: $hexMask");
+                    }
+                }
+            }
+        }
+
+        
         foreach ($parts as $part) {
             if (strpos($part, '-') !== false) {
                 list($start, $end) = explode('-', $part);
@@ -401,38 +516,57 @@ class DlinkSNMP {
 
             foreach ($ports as $port) {
                 $portInfo = [];
-                $portInfo["port"] = $port;
+                $portInfo["port"] = intval($port);
                 $portInfo["vlans"] = [];
-
-                // Получаем список всех VLAN
-                $vlanList = $this->getExistingVlans();
                 
-                foreach ($vlanList as $vlanId) {
-                    $taggedMask = $this->getVlanMask($vlanId, 'tagged');
-                    $untaggedMask = $this->getVlanMask($vlanId, 'untagged');
-                    
-                    if (!$taggedMask || !$untaggedMask) continue;
+                $pvidRaw = @snmp2_get($this->ip, $this->readOnlyCommunity, ".1.3.6.1.2.1.17.7.1.4.5.1.1." . intval($port));
+                $portInfo["pvid"] = $this->parseSnmpInt($pvidRaw);
+                $aliasRaw = @snmp2_get($this->ip, $this->readOnlyCommunity, ".1.3.6.1.2.1.31.1.1.1.18." . intval($port));
+                $portInfo["description"] = $this->parseSnmpString($aliasRaw);
+                
+                $this->logger->debug("Анализ порта $port");
 
-                    $byteIndex = floor(($port - 1) / 8);
-                    $bitInByte = 7 - (($port - 1) % 8);
-                    $bitMask = 1 << $bitInByte;
+                $byteIndex = floor(($port - 1) / 8);
+                $bitInByte = 7 - (($port - 1) % 8);
+                $bitMask = 1 << $bitInByte;
+                
+                $this->logger->debug("Порт $port: байт $byteIndex, бит $bitInByte, маска " . sprintf("0x%02X", $bitMask));
 
-                    if ($byteIndex < count($untaggedMask)) {
-                        if (hexdec($untaggedMask[$byteIndex]) & $bitMask) {
+                // Проверяем untagged VLAN'ы
+                foreach ($parsedUntaggedMasks as $vlanId => $mask) {
+                    if ($byteIndex < count($mask)) {
+                        $byteValue = hexdec($mask[$byteIndex]);
+                        if ($byteValue & $bitMask) {
                             $portInfo["vlans"][] = [
-                                "vlan" => $vlanId,
+                                "vlan" => intval($vlanId),
                                 "type" => "untagged"
                             ];
-                            continue;
+                            $this->logger->debug("Порт $port найден в VLAN $vlanId (untagged) - байт: " . sprintf("0x%02X", $byteValue));
                         }
                     }
-
-                    if ($byteIndex < count($taggedMask)) {
-                        if (hexdec($taggedMask[$byteIndex]) & $bitMask) {
-                            $portInfo["vlans"][] = [
-                                "vlan" => $vlanId,
-                                "type" => "tagged"
-                            ];
+                }
+                
+                // Проверяем tagged VLAN'ы
+                foreach ($parsedTaggedMasks as $vlanId => $mask) {
+                    if ($byteIndex < count($mask)) {
+                        $byteValue = hexdec($mask[$byteIndex]);
+                        if ($byteValue & $bitMask) {
+                            // Проверяем, не является ли порт уже untagged в этом VLAN
+                            $isAlreadyUntagged = false;
+                            foreach ($portInfo["vlans"] as $existingVlan) {
+                                if ($existingVlan["vlan"] == $vlanId && $existingVlan["type"] == "untagged") {
+                                    $isAlreadyUntagged = true;
+                                    break;
+                                }
+                            }
+                            
+                            if (!$isAlreadyUntagged) {
+                                $portInfo["vlans"][] = [
+                                    "vlan" => intval($vlanId),
+                                    "type" => "tagged"
+                                ];
+                                $this->logger->debug("Порт $port найден в VLAN $vlanId (tagged) - байт: " . sprintf("0x%02X", $byteValue));
+                            }
                         }
                     }
                 }
@@ -460,8 +594,12 @@ class DlinkSNMP {
         return $vlans;
     }
 
-    // Обновляем метод addPortsToVlan с новыми проверками
+    // Обновляем метод addPortsToVlan с корректной установкой EgressPorts + UntaggedPorts + PVID
     public function addPortsToVlan($portsStr, $vlanId, $tagged = false) {
+        if (!$this->readWriteRequired) {
+            throw new Exception("Для этой операции требуется read-write доступ");
+        }
+        
         try {
             $vlanId = $this->validateVlanId($vlanId);
             $validatedPorts = $this->validatePorts($portsStr);
@@ -472,43 +610,88 @@ class DlinkSNMP {
 
             $this->logVlanState("добавление портов " . implode(',', $validatedPorts) . " в VLAN $vlanId как " . ($tagged ? "tagged" : "untagged"));
             
-            // Получаем текущие маски
+            // Получаем текущие маски (dot1qVlanStaticEgressPorts = .2, dot1qVlanStaticUntaggedPorts = .4)
             $currentTaggedMask = $this->getVlanMask($vlanId, 'tagged');
             $currentUntaggedMask = $this->getVlanMask($vlanId, 'untagged');
             
             if (!$currentTaggedMask || !$currentUntaggedMask) {
                 throw new Exception("Не удалось получить текущие маски портов");
             }
+
+            $maskLen = max($this->maxBytes, count($currentTaggedMask), count($currentUntaggedMask));
+            $currentTaggedMask = array_pad($currentTaggedMask, $maskLen, '00');
+            $currentUntaggedMask = array_pad($currentUntaggedMask, $maskLen, '00');
             
-            // Создаем маску для новых портов
-            $newPortsMask = $this->createPortMask(implode(',', $validatedPorts));
+            // Создаем маску для новых портов ровно той же длины, что и маска коммутатора
+            $newPortsMask = $this->createPortMask(implode(',', $validatedPorts), $maskLen);
             
+            // В Q-BRIDGE-MIB порт обязан присутствовать в EgressPorts (.2) и для tagged, и для untagged
+            $egressValues = [];
+            for ($i = 0; $i < $maskLen; $i++) {
+                $egressValues[$i] = sprintf("%02X", hexdec($currentTaggedMask[$i]) | hexdec($newPortsMask[$i]));
+            }
+            $resultEgress = @snmp2_set(
+                $this->ip,
+                $this->readWriteCommunity,
+                ".1.3.6.1.2.1.17.7.1.4.3.1.2.$vlanId",
+                'x',
+                implode(" ", $egressValues)
+            );
+            if ($resultEgress === false) {
+                $this->handleSnmpError("обновлении EgressPorts", "VLAN ID: $vlanId, Порты: $portsStr");
+            }
+
             if ($tagged) {
-                // Для tagged портов объединяем текущую маску с новой
-                $taggedValues = array_map(function($current, $new) {
-                    return sprintf("%02X", hexdec($current) | hexdec($new));
-                }, $currentTaggedMask, $newPortsMask);
-                
-                $taggedValue = implode(" ", $taggedValues);
-                $result = snmp2_set($this->ip, $this->readWriteCommunity, 
-                                  ".1.3.6.1.2.1.17.7.1.4.3.1.2.$vlanId", 
-                                  'x', $taggedValue);
-                
-                if ($result === false) {
-                    $this->handleSnmpError("добавлении tagged портов", "VLAN ID: $vlanId, Порты: $portsStr");
+                // Если какие-то из этих портов раньше были untagged в этом VLAN — снимаем бит в UntaggedPorts (.4)
+                $needsUntaggedClear = false;
+                $untaggedValues = [];
+                for ($i = 0; $i < $maskLen; $i++) {
+                    $cur = hexdec($currentUntaggedMask[$i]);
+                    $add = hexdec($newPortsMask[$i]);
+                    if (($cur & $add) !== 0) {
+                        $needsUntaggedClear = true;
+                    }
+                    $untaggedValues[$i] = sprintf("%02X", $cur & (~$add & 0xFF));
+                }
+                if ($needsUntaggedClear) {
+                    $resUntag = @snmp2_set(
+                        $this->ip,
+                        $this->readWriteCommunity,
+                        ".1.3.6.1.2.1.17.7.1.4.3.1.4.$vlanId",
+                        'x',
+                        implode(" ", $untaggedValues)
+                    );
+                    if ($resUntag === false) {
+                        $this->handleSnmpError("снятии untagged флага для tagged портов", "VLAN ID: $vlanId, Порты: $portsStr");
+                    }
                 }
             } else {
-                // Для untagged портов
-                $untaggedValues = array_map(function($current, $new) {
-                    return sprintf("%02X", hexdec($current) | hexdec($new));
-                }, $currentUntaggedMask, $newPortsMask);
-                
-                $result = snmp2_set($this->ip, $this->readWriteCommunity,
-                                  ".1.3.6.1.2.1.17.7.1.4.3.1.4.$vlanId",
-                                  'x', implode(" ", $untaggedValues));
-                
+                // Для untagged портов выставляем бит в UntaggedPorts (.4) и PVID (.4.5.1.1.<port>)
+                $untaggedValues = [];
+                for ($i = 0; $i < $maskLen; $i++) {
+                    $untaggedValues[$i] = sprintf("%02X", hexdec($currentUntaggedMask[$i]) | hexdec($newPortsMask[$i]));
+                }
+                $result = @snmp2_set(
+                    $this->ip,
+                    $this->readWriteCommunity,
+                    ".1.3.6.1.2.1.17.7.1.4.3.1.4.$vlanId",
+                    'x',
+                    implode(" ", $untaggedValues)
+                );
                 if ($result === false) {
                     $this->handleSnmpError("добавлении untagged портов", "VLAN ID: $vlanId, Порты: $portsStr");
+                }
+
+                // Выставляем dot1qPvid для каждого untagged порта
+                foreach ($validatedPorts as $p) {
+                    $pvidOid = ".1.3.6.1.2.1.17.7.1.4.5.1.1.$p";
+                    $pvidRes = @snmp2_set($this->ip, $this->readWriteCommunity, $pvidOid, 'u', (int)$vlanId);
+                    if ($pvidRes === false) {
+                        $pvidRes = @snmp2_set($this->ip, $this->readWriteCommunity, $pvidOid, 'i', (int)$vlanId);
+                    }
+                    if ($pvidRes === false) {
+                        $this->logger->warning("Не удалось установить PVID $vlanId на порт $p");
+                    }
                 }
             }
             
@@ -521,6 +704,13 @@ class DlinkSNMP {
 
     // Удаление портов из VLAN
     public function removePortsFromVlan($portsStr, $vlanId) {
+        if (!$this->readWriteRequired) {
+            throw new Exception("Для этой операции требуется read-write доступ");
+        }
+
+        $vlanId = $this->validateVlanId($vlanId);
+        $validatedPorts = $this->validatePorts($portsStr);
+        
         if (!$this->checkVlanExists($vlanId)) {
             throw new Exception("VLAN $vlanId не существует");
         }
@@ -528,42 +718,88 @@ class DlinkSNMP {
         // Получаем текущие маски
         $taggedMask = $this->getVlanMask($vlanId, 'tagged');
         $untaggedMask = $this->getVlanMask($vlanId, 'untagged');
+        if (!$taggedMask || !$untaggedMask) {
+            throw new Exception("Не удалось получить текущие маски портов для VLAN $vlanId");
+        }
+
+        $maskLen = max($this->maxBytes, count($taggedMask), count($untaggedMask));
+        $taggedMask = array_pad($taggedMask, $maskLen, '00');
+        $untaggedMask = array_pad($untaggedMask, $maskLen, '00');
         
-        // Создаем маску для портов
-        $portMask = $this->createPortMask($portsStr);
+        // Создаем маску для портов полной длины
+        $portMask = $this->createPortMask(implode(',', $validatedPorts), $maskLen);
         
-        // Инвертируем маску портов
-        $invertedMask = array_map(function($byte) {
-            return sprintf("%02X", hexdec($byte) ^ 0xFF);
-        }, $portMask);
+        // Сначала очищаем untagged конфигурацию (.4), чтобы UntaggedPorts оставался подмножеством EgressPorts
+        $untaggedValues = [];
+        $taggedValues = [];
+        for ($i = 0; $i < $maskLen; $i++) {
+            $inv = hexdec($portMask[$i]) ^ 0xFF;
+            $untaggedValues[$i] = sprintf("%02X", hexdec($untaggedMask[$i]) & $inv);
+            $taggedValues[$i] = sprintf("%02X", hexdec($taggedMask[$i]) & $inv);
+        }
         
-        // Очищаем untagged конфигурацию
-        $untaggedValues = array_map(function($current, $inverted) {
-            return sprintf("%02X", hexdec($current) & hexdec($inverted));
-        }, $untaggedMask, $invertedMask);
-        
-        $result = snmp2_set($this->ip, $this->readWriteCommunity,
-                          ".1.3.6.1.2.1.17.7.1.4.3.1.4.$vlanId",
-                          'x', implode(" ", $untaggedValues));
-        
+        $result = @snmp2_set(
+            $this->ip,
+            $this->readWriteCommunity,
+            ".1.3.6.1.2.1.17.7.1.4.3.1.4.$vlanId",
+            'x',
+            implode(" ", $untaggedValues)
+        );
         if ($result === false) {
             throw new Exception("Ошибка удаления портов из VLAN (untagged)");
         }
         
-        // Очищаем tagged конфигурацию
-        $taggedValues = array_map(function($current, $inverted) {
-            return sprintf("%02X", hexdec($current) & hexdec($inverted));
-        }, $taggedMask, $invertedMask);
-        
-        $result = snmp2_set($this->ip, $this->readWriteCommunity,
-                          ".1.3.6.1.2.1.17.7.1.4.3.1.2.$vlanId",
-                          'x', implode(" ", $taggedValues));
-        
+        // Затем очищаем EgressPorts (.2)
+        $result = @snmp2_set(
+            $this->ip,
+            $this->readWriteCommunity,
+            ".1.3.6.1.2.1.17.7.1.4.3.1.2.$vlanId",
+            'x',
+            implode(" ", $taggedValues)
+        );
         if ($result === false) {
             throw new Exception("Ошибка удаления портов из VLAN (tagged)");
         }
+
+        // Если у порта PVID был равен удалённому VLAN (и это не VLAN 1) — сбрасываем PVID в 1
+        if ((int)$vlanId !== 1) {
+            foreach ($validatedPorts as $p) {
+                $pvidOid = ".1.3.6.1.2.1.17.7.1.4.5.1.1.$p";
+                $curPvid = $this->parseSnmpInt(@snmp2_get($this->ip, $this->readOnlyCommunity, $pvidOid));
+                if ($curPvid === (int)$vlanId) {
+                    $pvidRes = @snmp2_set($this->ip, $this->readWriteCommunity, $pvidOid, 'u', 1);
+                    if ($pvidRes === false) {
+                        @snmp2_set($this->ip, $this->readWriteCommunity, $pvidOid, 'i', 1);
+                    }
+                }
+            }
+        }
         
         return true;
+    }
+
+    // Установка описания порта (IF-MIB::ifAlias)
+    public function setPortDescription($portsStr, $description) {
+        if (!$this->readWriteRequired) {
+            throw new Exception("Для этой операции требуется read-write доступ");
+        }
+
+        $validatedPorts = $this->validatePorts($portsStr);
+        $cleanDesc = $this->sanitizePortDescription($description);
+
+        foreach ($validatedPorts as $p) {
+            $oid = ".1.3.6.1.2.1.31.1.1.1.18.$p";
+            $res = @snmp2_set($this->ip, $this->readWriteCommunity, $oid, 's', $cleanDesc);
+            if ($res === false) {
+                $this->handleSnmpError("установке описания порта $p", "Описание: $cleanDesc");
+            }
+        }
+
+        $this->logger->info("Установлено описание '$cleanDesc' на порты: " . implode(',', $validatedPorts));
+        return [
+            'ports' => $validatedPorts,
+            'description' => $cleanDesc,
+        ];
     }
 
     // Добавляем метод для получения информации о коммутаторе
@@ -575,15 +811,24 @@ class DlinkSNMP {
         
         try {
             // Получаем информацию о модели
-            $sysDescr = snmp2_get($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.1.1.0');
-            if ($sysDescr !== false && preg_match('/STRING: "(.*)"/', $sysDescr, $matches)) {
-                $info['model'] = $matches[1];
+            $sysDescr = @snmp2_get($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.1.1.0');
+            if ($sysDescr !== false) {
+                $info['model'] = $this->parseSnmpString($sysDescr);
             }
             
             // Получаем имя коммутатора
-            $sysName = snmp2_get($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.1.5.0');
-            if ($sysName !== false && preg_match('/STRING: "(.*)"/', $sysName, $matches)) {
-                $info['name'] = $matches[1];
+            $sysName = @snmp2_get($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.1.5.0');
+            if ($sysName !== false) {
+                $info['name'] = $this->parseSnmpString($sysName);
+            }
+
+            // Получаем базовый MAC коммутатора (BRIDGE-MIB::dot1dBaseBridgeAddress)
+            $baseMac = @snmp2_get($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.17.1.1.0');
+            if ($baseMac !== false && preg_match('/Hex-STRING:\s*(.+)/is', $baseMac, $m)) {
+                $hex = preg_replace('/[^0-9A-Fa-f]/', '', $m[1]);
+                if (strlen($hex) === 12) {
+                    $info['mac'] = strtoupper(implode(':', str_split($hex, 2)));
+                }
             }
         } catch (Exception $e) {
             // Игнорируем ошибки при получении дополнительной информации
@@ -597,53 +842,28 @@ class DlinkSNMP {
         $interfaces = [];
         
         try {
-            echo "DEBUG: Начинаем получение информации об интерфейсах\n";
-            
-            // Получаем описания интерфейсов
-            echo "DEBUG: Пытаемся получить описания интерфейсов...\n";
-            $ifDescr = snmp2_walk($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.2.1.2');
+            $ifDescr = @snmp2_walk($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.2.1.2');
             if ($ifDescr === false) {
-                echo "DEBUG: Ошибка получения описаний интерфейсов\n";
                 throw new Exception("Ошибка получения описаний интерфейсов");
             }
-            echo "DEBUG: Получено описаний интерфейсов: " . count($ifDescr) . "\n";
             
-            // Получаем статус интерфейсов
-            echo "\nDEBUG: Пытаемся получить статус интерфейсов...\n";
-            $ifOperStatus = snmp2_walk($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.2.1.8');
+            $ifOperStatus = @snmp2_walk($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.2.1.8');
             if ($ifOperStatus === false) {
-                echo "DEBUG: Ошибка получения статуса интерфейсов\n";
                 throw new Exception("Ошибка получения статуса интерфейсов");
             }
-            echo "DEBUG: Получено статусов интерфейсов: " . count($ifOperStatus) . "\n";
             
-            // Получаем скорость интерфейсов
-            echo "\nDEBUG: Пытаемся получить скорость интерфейсов...\n";
-            $ifSpeed = snmp2_walk($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.2.1.5');
+            $ifSpeed = @snmp2_walk($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.2.1.5');
             if ($ifSpeed === false) {
-                echo "DEBUG: Ошибка получения скорости интерфейсов\n";
                 throw new Exception("Ошибка получения скорости интерфейсов");
             }
-            echo "DEBUG: Получено скоростей интерфейсов: " . count($ifSpeed) . "\n";
             
-            // Получаем MAC-адреса интерфейсов
-            echo "\nDEBUG: Пытаемся получить MAC-адреса интерфейсов...\n";
-            $ifPhysAddress = snmp2_walk($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.2.1.6');
+            $ifPhysAddress = @snmp2_walk($this->ip, $this->readOnlyCommunity, '.1.3.6.1.2.1.2.2.1.6');
             if ($ifPhysAddress === false) {
-                echo "DEBUG: Ошибка получения MAC-адресов интерфейсов\n";
                 throw new Exception("Ошибка получения MAC-адресов интерфейсов");
             }
-            echo "DEBUG: Получено MAC-адресов интерфейсов: " . count($ifPhysAddress) . "\n";
             
-            echo "\nDEBUG: Начинаем обработку полученных данных...\n";
-            
-            // Обрабатываем каждый интерфейс
             for ($i = 0; $i < count($ifDescr); $i++) {
-                echo "\nDEBUG: Обработка интерфейса с индексом: " . ($i + 1) . "\n";
-                
-                // Извлекаем описание
-                $description = preg_replace('/^STRING: "(.+)"$/', '$1', $ifDescr[$i]);
-                echo "DEBUG: Описание интерфейса: $description\n";
+                $description = $this->parseSnmpString($ifDescr[$i]);
                 
                 $interface = [
                     'index' => $i + 1,
@@ -651,49 +871,35 @@ class DlinkSNMP {
                     'type' => 'unknown'
                 ];
                 
-                // Добавляем статус интерфейса
                 if (isset($ifOperStatus[$i])) {
-                    $status = preg_replace('/^INTEGER: (\d+)$/', '$1', $ifOperStatus[$i]);
+                    $status = $this->parseSnmpInt($ifOperStatus[$i]);
                     $interface['status'] = $this->getInterfaceStatus((int)$status);
-                    echo "DEBUG: Статус интерфейса: {$interface['status']}\n";
                 }
                 
-                // Добавляем скорость интерфейса
                 if (isset($ifSpeed[$i])) {
-                    $speed = preg_replace('/^Gauge32: (\d+)$/', '$1', $ifSpeed[$i]);
+                    $speed = $this->parseSnmpInt($ifSpeed[$i]);
                     $interface['speed'] = $this->formatSpeed((int)$speed);
-                    echo "DEBUG: Скорость интерфейса: {$interface['speed']}\n";
                 }
                 
-                // Добавляем MAC-адрес
                 if (isset($ifPhysAddress[$i])) {
-                    $mac = preg_replace('/^Hex-STRING: (.+)$/', '$1', $ifPhysAddress[$i]);
-                    if ($mac !== '00 00 00 00 00 00') {
-                        $interface['mac'] = trim($mac);
-                        echo "DEBUG: MAC-адрес интерфейса: {$interface['mac']}\n";
+                    $mac = trim(preg_replace('/^Hex-STRING:\s*/i', '', $ifPhysAddress[$i]));
+                    if ($mac !== '00 00 00 00 00 00' && $mac !== '') {
+                        $interface['mac'] = $mac;
                     }
                 }
                 
-                // Определяем тип интерфейса
                 $index = $i + 1;
-                if ($index <= 24) {
-                    $interface['type'] = 'physical';
-                } elseif ($index <= 26) {
-                    $interface['type'] = 'combo';
-                } elseif (strpos($description, '802.1Q') === 0) {
+                if ($index <= $this->portCount) {
+                    $interface['type'] = ($index > 24) ? 'combo' : 'physical';
+                } elseif (strpos($description, '802.1Q') === 0 || stripos($description, 'vlan') !== false) {
                     $interface['type'] = 'vlan';
                 } else {
                     $interface['type'] = 'system';
                 }
-                echo "DEBUG: Тип интерфейса: {$interface['type']}\n";
                 
                 $interfaces[] = $interface;
             }
-            
-            echo "\nDEBUG: Всего обработано интерфейсов: " . count($interfaces) . "\n";
-            
         } catch (Exception $e) {
-            echo "DEBUG: Произошла ошибка: " . $e->getMessage() . "\n";
             throw new Exception("Ошибка получения информации об интерфейсах: " . $e->getMessage());
         }
         
@@ -726,6 +932,39 @@ class DlinkSNMP {
             7 => "LOWER LAYER DOWN"
         ];
         return isset($statuses[$status]) ? $statuses[$status] : "UNKNOWN";
+    }
+
+    // Сохранение конфигурации коммутатора
+    public function saveConfig() {
+        if (!$this->readWriteRequired) {
+            throw new Exception("Для этой операции требуется read-write доступ");
+        }
+        
+        try {
+            $this->logger->info("Попытка сохранения конфигурации коммутатора");
+            
+            // 1. AGENT-GENERAL-MIB::agentSaveCfg (DES-3028/3526/3200 и др.)
+            $result1 = @snmp2_set($this->ip, $this->readWriteCommunity, ".1.3.6.1.4.1.171.12.1.2.6.0", 'i', 2);
+            if ($result1 === false) {
+                $result1 = @snmp2_set($this->ip, $this->readWriteCommunity, ".1.3.6.1.4.1.171.12.1.2.6.0", 'i', 5);
+            }
+            if ($result1 === false) {
+                $result1 = @snmp2_set($this->ip, $this->readWriteCommunity, ".1.3.6.1.4.1.171.12.1.2.6.0", 'i', 3);
+            }
+            
+            // 2. Альтернативный OID сохранения для новых ревизий DGS/DES
+            $result2 = @snmp2_set($this->ip, $this->readWriteCommunity, ".1.3.6.1.4.1.171.12.1.2.18.4.0", 'i', 2);
+            
+            if ($result1 === false && $result2 === false) {
+                $this->logger->warning("Оба OID сохранения вернули false на {$this->ip}");
+            }
+            
+            $this->logger->info("Запросы на сохранение конфигурации отправлены");
+            return true;
+        } catch (Exception $e) {
+            $this->logger->error("Ошибка при сохранении конфигурации: " . $e->getMessage());
+            throw new Exception("Ошибка при сохранении конфигурации: " . $e->getMessage());
+        }
     }
 
     public function getApiDocs() {
@@ -976,6 +1215,37 @@ class DlinkSNMP {
                         'browser' => '/snmp_api.php/interfaces?ip=10.2.0.65'
                     ]
                 ],
+                'save' => [
+                    'description' => 'Сохранение конфигурации коммутатора',
+                    'usage' => [
+                        'cli' => 'php snmp_api.php <ip> save',
+                        'http' => [
+                            'method' => 'POST',
+                            'endpoint' => '/',
+                            'body' => [
+                                'ip' => 'string (IP-адрес коммутатора)',
+                                'action' => 'save'
+                            ]
+                        ],
+                        'get' => [
+                            'url' => '/snmp_api.php/save?ip=<ip>',
+                            'example' => '/snmp_api.php/save?ip=10.2.0.65'
+                        ]
+                    ],
+                    'returns' => [
+                        'success' => 'true/false',
+                        'message' => 'Сообщение об успехе или ошибке'
+                    ],
+                    'notes' => [
+                        'Метод отправляет запросы на сохранение конфигурации без ожидания ответа от коммутатора',
+                        'Используются OID: .1.3.6.1.4.1.171.12.1.2.6.0 и .1.3.6.1.4.1.171.12.1.2.18.4.0'
+                    ],
+                    'examples' => [
+                        'cli' => 'php snmp_api.php 10.2.0.65 save',
+                        'curl' => 'curl -X POST -H "Content-Type: application/json" -d \'{"ip":"10.2.0.65","action":"save"}\' /snmp_api.php',
+                        'browser' => '/snmp_api.php/save?ip=10.2.0.65'
+                    ]
+                ],
                 'help' => [
                     'description' => 'Получение документации по API',
                     'usage' => [
@@ -1029,24 +1299,21 @@ class DlinkSNMP {
         try {
             // Проверяем доступность коммутатора через sysDescr (для read-only)
             if ($type === 'read-only') {
-                $result = snmp2_get($this->ip, $community, '.1.3.6.1.2.1.1.1.0');
+                $result = @snmp2_get($this->ip, $community, '.1.3.6.1.2.1.1.1.0');
                 if ($result === false) {
                     throw new Exception("Ошибка проверки read-only community");
                 }
             } else {
                 // Для read-write пробуем получить и установить sysName
-                $currentName = snmp2_get($this->ip, $community, '.1.3.6.1.2.1.1.5.0');
-                if ($currentName === false) {
+                $currentNameRaw = @snmp2_get($this->ip, $community, '.1.3.6.1.2.1.1.5.0');
+                if ($currentNameRaw === false) {
                     throw new Exception("Ошибка проверки read-write community (чтение)");
                 }
                 
-                // Извлекаем текущее имя из строки вида 'STRING: "name"'
-                if (preg_match('/STRING: "(.*)"/', $currentName, $matches)) {
-                    $currentName = $matches[1];
-                }
+                $currentName = $this->parseSnmpString($currentNameRaw);
                 
                 // Пробуем установить то же самое значение обратно
-                $result = snmp2_set($this->ip, $community, '.1.3.6.1.2.1.1.5.0', 's', $currentName);
+                $result = @snmp2_set($this->ip, $community, '.1.3.6.1.2.1.1.5.0', 's', $currentName);
                 if ($result === false) {
                     throw new Exception("Ошибка проверки read-write community (запись)");
                 }
@@ -1099,7 +1366,11 @@ if (php_sapi_name() === 'cli') {
         $logger->debug("Параметры команды: IP=$ip, Action=$action, Ports=" . ($ports ?? 'null') . 
                       ", VLAN=" . ($vlan ?? 'null') . ", Tagged=" . ($tagged ? 'true' : 'false'));
 
-        $snmp = new DlinkSNMP($ip);
+        // Определяем, нужен ли read-write доступ
+        $readWriteActions = ['add', 'remove', 'create', 'delete', 'save'];
+        $readWriteRequired = in_array($action, $readWriteActions);
+        
+        $snmp = new DlinkSNMP($ip, $readWriteRequired);
         
         switch ($action) {
             case 'info':
@@ -1228,6 +1499,11 @@ if (php_sapi_name() === 'cli') {
                 }
                 break;
 
+            case 'save':
+                $result = $snmp->saveConfig();
+                echo "Запросы на сохранение конфигурации отправлены\n";
+                break;
+
             case 'update':
                 try {
                     // Создаем временную директорию
@@ -1320,7 +1596,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
                 exit;
             }
-            // ... остальной код для update
         }
         
         // Для всех остальных действий требуется IP
@@ -1328,16 +1603,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             throw new Exception("Необходимо указать IP-адрес");
         }
         
-        $snmp = new DlinkSNMP($input['ip']);
+        // Определяем, нужен ли read-write доступ
+        $readWriteActions = ['add', 'remove', 'create', 'delete', 'save', 'description'];
+        $readWriteRequired = in_array($input['action'], $readWriteActions);
+        
+        $snmp = new DlinkSNMP($input['ip'], $readWriteRequired);
         $result = null;
         
         switch ($input['action']) {
             case 'info':
-                $info = $snmp->getSwitchInfo();
-                echo json_encode([
-                    'success' => true,
-                    'data' => $info
-                ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+                $result = $snmp->getSwitchInfo();
                 break;
 
             case 'get':
@@ -1351,7 +1626,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!isset($input['ports']) || !isset($input['vlan'])) {
                     throw new Exception("Необходимо указать порты и VLAN");
                 }
-                $tagged = isset($input['tagged']) ? $input['tagged'] : false;
+                // Правильная обработка параметра tagged
+                $tagged = false;
+                if (isset($input['tagged'])) {
+                    if (is_bool($input['tagged'])) {
+                        $tagged = $input['tagged'];
+                    } else {
+                        $tagged = filter_var($input['tagged'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+                        if ($tagged === null) {
+                            throw new Exception("Параметр tagged должен быть логическим значением");
+                        }
+                    }
+                }
                 $result = $snmp->addPortsToVlan($input['ports'], $input['vlan'], $tagged);
                 break;
                 
@@ -1361,57 +1647,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $result = $snmp->removePortsFromVlan($input['ports'], $input['vlan']);
                 break;
+
+            case 'description':
+                if (!isset($input['ports'])) {
+                    throw new Exception("Необходимо указать порты");
+                }
+                $desc = isset($input['description']) ? (string)$input['description'] : '';
+                $result = $snmp->setPortDescription($input['ports'], $desc);
+                break;
                 
             case 'interfaces':
-                $interfaces = $snmp->getInterfaces();
-                echo "=== Интерфейсы коммутатора ===\n\n";
-                
-                echo "Физические порты:\n";
-                echo "----------------\n";
-                foreach ($interfaces as $interface) {
-                    if ($interface['type'] === 'physical' || $interface['type'] === 'combo') {
-                        $portType = $interface['type'] === 'physical' ? "Медный порт" : "Combo порт";
-                        echo "Порт {$interface['index']} ($portType)\n";
-                        echo "Описание: {$interface['description']}\n";
-                        if (isset($interface['status'])) {
-                            echo "Статус: {$interface['status']}\n";
-                        }
-                        if (isset($interface['speed'])) {
-                            echo "Скорость: {$interface['speed']}\n";
-                        }
-                        if (isset($interface['mac'])) {
-                            echo "MAC: {$interface['mac']}\n";
-                        }
-                        echo "----------------\n";
-                    }
-                }
-                
-                echo "\nVLAN интерфейсы:\n";
-                echo "----------------\n";
-                foreach ($interfaces as $interface) {
-                    if ($interface['type'] === 'vlan') {
-                        echo "Интерфейс: {$interface['description']}\n";
-                        if (isset($interface['status'])) {
-                            echo "Статус: {$interface['status']}\n";
-                        }
-                        echo "----------------\n";
-                    }
-                }
-                
-                echo "\nСистемные интерфейсы:\n";
-                echo "----------------\n";
-                foreach ($interfaces as $interface) {
-                    if ($interface['type'] === 'system') {
-                        echo "Интерфейс: {$interface['description']}\n";
-                        if (isset($interface['status'])) {
-                            echo "Статус: {$interface['status']}\n";
-                        }
-                        if (isset($interface['mac'])) {
-                            echo "MAC: {$interface['mac']}\n";
-                        }
-                        echo "----------------\n";
-                    }
-                }
+                $result = $snmp->getInterfaces();
                 break;
                 
             case 'create':
@@ -1422,9 +1668,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 break;
                 
             case 'delete':
-                echo "DEBUG: Вход в case 'delete'\n";
-                echo "DEBUG: vlan = " . ($input['vlan'] ?? 'null') . "\n";
-                if ($input['vlan'] === null) {
+                if (!isset($input['vlan']) || $input['vlan'] === null) {
                     throw new Exception("Необходимо указать ID VLAN");
                 }
                 $result = $snmp->deleteVlan($input['vlan']);
@@ -1434,7 +1678,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'data' => $result
                 ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
                 exit;
-                break;
 
             case 'vlans':
                 $result = $snmp->getVlanDetails();
@@ -1490,15 +1733,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
                     exit;
                 }
-                break;
 
             case 'help':
                 $snmp = new DlinkSNMP();
-                $docs = $snmp->getApiDocs();
-                echo json_encode([
-                    'success' => true,
-                    'data' => $docs
-                ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+                $result = $snmp->getApiDocs();
+                break;
+
+            case 'save':
+                $result = $snmp->saveConfig();
                 break;
 
             default:
@@ -2156,7 +2398,11 @@ HTML;
                 throw new Exception("Необходимо указать IP-адрес");
             }
             
-            $snmp = new DlinkSNMP($ip);
+            // Определяем, нужен ли read-write доступ
+            $readWriteActions = ['add', 'remove', 'create', 'delete', 'save', 'description'];
+            $readWriteRequired = in_array($action, $readWriteActions);
+            
+            $snmp = new DlinkSNMP($ip, $readWriteRequired);
             $result = null;
             
             switch ($action) {
@@ -2175,7 +2421,7 @@ HTML;
                     if (!isset($_GET['ports']) || !isset($_GET['vlan'])) {
                         throw new Exception("Необходимо указать порты и VLAN");
                     }
-                    $tagged = isset($_GET['tagged']) ? $_GET['tagged'] : false;
+                    $tagged = isset($_GET['tagged']) ? filter_var($_GET['tagged'], FILTER_VALIDATE_BOOLEAN) : false;
                     $result = $snmp->addPortsToVlan($_GET['ports'], $_GET['vlan'], $tagged);
                     break;
                     
@@ -2184,6 +2430,14 @@ HTML;
                         throw new Exception("Необходимо указать порты и VLAN");
                     }
                     $result = $snmp->removePortsFromVlan($_GET['ports'], $_GET['vlan']);
+                    break;
+
+                case 'description':
+                    if (!isset($_GET['ports'])) {
+                        throw new Exception("Необходимо указать порты");
+                    }
+                    $desc = isset($_GET['description']) ? (string)$_GET['description'] : '';
+                    $result = $snmp->setPortDescription($_GET['ports'], $desc);
                     break;
                     
                 case 'interfaces':
@@ -2268,11 +2522,11 @@ HTML;
 
                 case 'help':
                     $snmp = new DlinkSNMP();
-                    $docs = $snmp->getApiDocs();
-                    echo json_encode([
-                        'success' => true,
-                        'data' => $docs
-                    ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+                    $result = $snmp->getApiDocs();
+                    break;
+
+                case 'save':
+                    $result = $snmp->saveConfig();
                     break;
 
                 default:

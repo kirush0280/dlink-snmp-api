@@ -28,7 +28,7 @@ class Logger {
         $timestamp = date('Y-m-d H:i:s');
         $formattedMessage = sprintf("[%s] [%s] %s\n", $timestamp, $level, $message);
         
-        file_put_contents($this->logFile, $formattedMessage, FILE_APPEND);
+        @file_put_contents($this->logFile, $formattedMessage, FILE_APPEND);
     }
 
     public function info($message) {
@@ -89,4 +89,4 @@ class Logger {
             }
         }
     }
-}
+} 
